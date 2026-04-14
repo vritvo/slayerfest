@@ -23,6 +23,7 @@ grad_notes/
 logs
 backups/
 notes
+sources/
 
 # Generated site
 !docs/papers/
