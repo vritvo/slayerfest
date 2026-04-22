@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import tempfile
 import toml
@@ -2139,10 +2140,15 @@ min_rating_threshold: {min_rating}"""
         metadata += "\n---\n\n"
         
         full_content = metadata + content
-        
+
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(full_content)
-        
+
+        # Extract <citation_hints> JSON (if present) into a sidecar file the
+        # UndergradResearchAssistantBot can consume. The tags themselves stay
+        # in the .md file — _extract_paper_content strips them for the PDF.
+        self._save_citation_hints(content, paper_folder)
+
         # Generate PDF from the paper content
         self._generate_pdf(content, topic, paper_folder, filename_base)
         
@@ -2153,6 +2159,32 @@ min_rating_threshold: {min_rating}"""
         
         return output_path
     
+    def _save_citation_hints(self, content: str, paper_folder: Path) -> None:
+        """Extract <citation_hints> JSON block from the professor's output and
+        write it to citation_hints.json in the paper folder. The undergrad
+        research assistant consumes this file.
+        """
+        match = re.search(
+            r'<citation_hints>(.*?)</citation_hints>',
+            content,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if not match:
+            return
+        raw = match.group(1).strip()
+        # Strip optional ```json fences the model sometimes adds.
+        raw = re.sub(r'^```(?:json)?\s*', '', raw)
+        raw = re.sub(r'\s*```$', '', raw)
+        try:
+            hints = json.loads(raw)
+        except json.JSONDecodeError as e:
+            console.print(f"[yellow]Could not parse <citation_hints> JSON: {e}[/yellow]")
+            return
+        hints_path = paper_folder / "citation_hints.json"
+        with open(hints_path, 'w', encoding='utf-8') as f:
+            json.dump(hints, f, indent=2, ensure_ascii=False)
+        console.print(f"[blue]Saved {len(hints)} citation hint(s) to {hints_path}[/blue]")
+
     def _generate_pdf(self, content: str, title: str, paper_folder: Path, filename_base: str):
         """Generate PDF versions of the paper using pandoc (both original and aged scan)
         
@@ -2336,7 +2368,10 @@ header-includes: |
         
         # Remove scratchpad sections
         content = re.sub(r'<scratchpad>.*?</scratchpad>', '', content, flags=re.DOTALL | re.IGNORECASE)
-        
+
+        # Remove citation_hints sections (saved separately to citation_hints.json)
+        content = re.sub(r'<citation_hints>.*?</citation_hints>', '', content, flags=re.DOTALL | re.IGNORECASE)
+
         # Extract content from <academic_paper> tags if present
         academic_paper_match = re.search(r'<academic_paper>(.*?)</academic_paper>', content, flags=re.DOTALL | re.IGNORECASE)
         if academic_paper_match:
@@ -2362,6 +2397,331 @@ header-includes: |
         content = content.strip()
         
         return content
+
+
+class UndergradResearchAssistantBot:
+    """Grounds philosophical references in a finished paper with verbatim
+    quotes from the sources/ folder, plus a Chicago author-date citation.
+
+    Runs AFTER the professor has written the paper. Reads the paper + the
+    professor's citation_hints.json (if present), generates keyword search
+    plans, calls sources_search.search() to fetch candidate passages, asks
+    Claude to produce find/replace edits that weave verbatim quotes into the
+    paper's prose, validates each edit locally, applies them, and appends a
+    ## Citations section with Chicago bibliography + BibTeX entries.
+
+    The professor's argument is never rewritten — only local phrasing may be
+    adjusted to accommodate a quote. Any edit whose verbatim_quote is not a
+    character-for-character substring of a fetched passage is dropped.
+    """
+
+    SOURCES_DIR = Path(__file__).parent / "sources"
+    METADATA_FILE = SOURCES_DIR / "metadata.toml"
+
+    def __init__(self, api_key: str):
+        self.client = Anthropic(api_key=api_key)
+
+    def _load_prompts(self) -> dict:
+        config = toml.load(Path("prompts.toml"))
+        if "undergrad_research_assistant" not in config:
+            raise ValueError("Missing [undergrad_research_assistant] section in prompts.toml")
+        return config["undergrad_research_assistant"]
+
+    def _load_model_config(self) -> str:
+        config = toml.load(Path("prompts.toml"))
+        return config.get("models", {}).get("research_assistant", "claude-sonnet-4-20250514")
+
+    def _load_api_settings(self) -> dict:
+        config = toml.load(Path("prompts.toml"))
+        api = config.get("api_settings", {})
+        return {
+            "temperature": api.get("research_assistant_temperature", 0.3),
+            "max_tokens": api.get("research_assistant_max_tokens", 4096),
+        }
+
+    def _load_source_metadata(self) -> dict:
+        if not self.METADATA_FILE.exists():
+            raise FileNotFoundError(f"Source metadata not found: {self.METADATA_FILE}")
+        return toml.load(self.METADATA_FILE)
+
+    @staticmethod
+    def _last_name(author: str) -> str:
+        return author.strip().split()[-1]
+
+    @staticmethod
+    def _find_paper_file(paper_folder: Path) -> Path:
+        candidates = sorted(paper_folder.glob("paper*.md"))
+        candidates = [p for p in candidates if not p.name.endswith("_for_pdf.md")]
+        if not candidates:
+            raise FileNotFoundError(f"No paper*.md in {paper_folder}")
+        return candidates[-1]
+
+    @staticmethod
+    def _extract_paper_body(raw: str) -> tuple[str, str, str]:
+        """Split the raw paper.md into (preface, body, suffix).
+
+        `body` is the academic paper content (between <academic_paper> tags
+        when present, otherwise everything after the YAML frontmatter).
+        `preface` + `body` + `suffix` reassembles the original exactly, so
+        local find/replace on `body` preserves frontmatter, scratchpad, and
+        citation_hints.
+        """
+        match = re.search(
+            r'(<academic_paper>)(.*?)(</academic_paper>)',
+            raw,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if match:
+            preface = raw[:match.start(2)]
+            body = match.group(2)
+            suffix = raw[match.end(2):]
+            return preface, body, suffix
+        # Fall back to frontmatter split.
+        fm_match = re.match(r'^---\n.*?\n---\n', raw, flags=re.DOTALL)
+        if fm_match:
+            return raw[:fm_match.end()], raw[fm_match.end():], ""
+        return "", raw, ""
+
+    def _call_claude(self, system: str, user: str, *, label: str) -> str:
+        model = self._load_model_config()
+        api = self._load_api_settings()
+        estimated = estimate_token_count(system + user)
+        console.print(f"[blue]{label}: estimated input tokens ~{estimated:,}[/blue]")
+        wait_for_rate_limit(estimated, tokens_per_minute_limit=20000, enabled=True)
+        response = self.client.messages.create(
+            model=model,
+            max_tokens=api["max_tokens"],
+            temperature=api["temperature"],
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+        return response.content[0].text
+
+    @staticmethod
+    def _parse_json_array(text: str) -> list:
+        """Tolerantly parse a JSON array from Claude's response."""
+        text = text.strip()
+        text = re.sub(r'^```(?:json)?\s*', '', text)
+        text = re.sub(r'\s*```$', '', text)
+        # Find the first [ ... ] span, greedy match across newlines.
+        match = re.search(r'\[.*\]', text, flags=re.DOTALL)
+        if not match:
+            raise ValueError(f"No JSON array found in response: {text[:200]}")
+        return json.loads(match.group(0))
+
+    def _generate_search_plans(self, paper_text: str, hints: list, source_keys: list) -> list:
+        prompts = self._load_prompts()
+        user = (
+            prompts["keyword_generation_user_prompt"]
+            .replace("{{PAPER_TEXT}}", paper_text)
+            .replace("{{PROFESSOR_HINTS}}", json.dumps(hints, indent=2, ensure_ascii=False))
+            .replace("{{SOURCE_FILENAMES}}", "\n".join(f"- {k}" for k in source_keys))
+        )
+        raw = self._call_claude(
+            prompts["keyword_generation_system_prompt"],
+            user,
+            label="Undergrad keyword generation",
+        )
+        return self._parse_json_array(raw)
+
+    def _fetch_passages(self, plans: list) -> list:
+        """Run sources_search for each plan's terms, restrict to likely_source
+        when present, and attach the passages to each plan.
+        """
+        from sources_search import search as sources_search_fn  # lazy import
+
+        out = []
+        for plan in plans:
+            terms = plan.get("search_terms") or []
+            if not terms:
+                continue
+            hits = sources_search_fn(terms)
+            likely = plan.get("likely_source")
+            if likely:
+                hits = [h for h in hits if h.source.replace(".txt", "") == likely] or hits
+            plan_with_passages = dict(plan)
+            plan_with_passages["passages"] = [
+                {"source": h.source, "term": h.term, "passage": h.passage}
+                for h in hits[:6]
+            ]
+            out.append(plan_with_passages)
+        return out
+
+    def _generate_edits(self, paper_text: str, claims_with_passages: list, metadata: dict) -> list:
+        prompts = self._load_prompts()
+        user = (
+            prompts["revision_user_prompt"]
+            .replace("{{PAPER_TEXT}}", paper_text)
+            .replace("{{CLAIMS_WITH_PASSAGES}}", json.dumps(claims_with_passages, indent=2, ensure_ascii=False))
+            .replace("{{SOURCE_METADATA}}", json.dumps(metadata, indent=2, ensure_ascii=False))
+        )
+        raw = self._call_claude(
+            prompts["revision_system_prompt"],
+            user,
+            label="Undergrad revision",
+        )
+        return self._parse_json_array(raw)
+
+    def _validate_edit(self, edit: dict, paper_body: str, claims_with_passages: list, metadata: dict) -> Optional[str]:
+        """Return None if the edit is valid, else a reason string for logging."""
+        required = ["source_key", "verbatim_quote", "find", "replace"]
+        for k in required:
+            if not edit.get(k):
+                return f"missing field: {k}"
+        source_key = edit["source_key"]
+        if source_key not in metadata:
+            return f"unknown source_key: {source_key}"
+        quote = edit["verbatim_quote"]
+        find = edit["find"]
+        replace = edit["replace"]
+        # find must appear exactly once in the paper body
+        occurrences = paper_body.count(find)
+        if occurrences == 0:
+            return "find not found in paper body"
+        if occurrences > 1:
+            return f"find not unique ({occurrences} occurrences)"
+        # replace must contain the quote wrapped in ASCII double quotes
+        if f'"{quote}"' not in replace:
+            return "replace does not contain the verbatim quote in ASCII double quotes"
+        # replace must contain a (LastName Year) citation for this source
+        last = self._last_name(metadata[source_key]["author"])
+        year = metadata[source_key]["year"]
+        if f"({last} {year})" not in replace and f"{last} ({year})" not in replace:
+            return f"replace missing Chicago citation for ({last} {year})"
+        # the verbatim quote must be a substring of one of the fetched passages
+        # for this source, after whitespace normalization. PDF-extracted passages
+        # contain arbitrary line breaks; verify_citations.py normalizes the same
+        # way, so a match here implies the final paper will pass verification.
+        quote_norm = re.sub(r"\s+", " ", quote).strip()
+        for claim in claims_with_passages:
+            for p in claim.get("passages", []):
+                if p["source"].replace(".txt", "") != source_key:
+                    continue
+                passage_norm = re.sub(r"\s+", " ", p["passage"]).strip()
+                if quote_norm in passage_norm:
+                    return None
+        return "verbatim_quote not found in any fetched passage for this source"
+
+    @staticmethod
+    def _build_citations_section(used_keys: list, metadata: dict, inline_quotes_by_key: dict) -> str:
+        """Render a Chicago bibliography + BibTeX block for the cited sources."""
+        lines = ["## Citations", ""]
+        # Sort by author last name then year for a stable bibliography
+        ordered = sorted(
+            used_keys,
+            key=lambda k: (UndergradResearchAssistantBot._last_name(metadata[k]["author"]),
+                           metadata[k]["year"]),
+        )
+        for k in ordered:
+            m = metadata[k]
+            last = UndergradResearchAssistantBot._last_name(m["author"])
+            first = m["author"].strip()[:-len(last)].strip()
+            lines.append(f"{last}, {first}. {m['year']}. *{m['title']}*.")
+            lines.append("")
+            for q in inline_quotes_by_key.get(k, []):
+                lines.append(f"> \"{q}\"")
+                lines.append("")
+        lines.append("### BibTeX")
+        lines.append("")
+        lines.append("```bibtex")
+        for k in ordered:
+            m = metadata[k]
+            last = UndergradResearchAssistantBot._last_name(m["author"])
+            first = m["author"].strip()[:-len(last)].strip()
+            lines.append(f"@book{{{m['bibtex_key']},")
+            lines.append(f"  author = {{{last}, {first}}},")
+            lines.append(f"  title  = {{{m['title']}}},")
+            lines.append(f"  year   = {{{m['year']}}}")
+            lines.append("}")
+            lines.append("")
+        lines.append("```")
+        return "\n".join(lines).rstrip() + "\n"
+
+    def add_citations(self, paper_folder: Path) -> Path:
+        paper_folder = Path(paper_folder)
+        if not paper_folder.exists():
+            raise FileNotFoundError(f"Paper folder not found: {paper_folder}")
+
+        paper_path = self._find_paper_file(paper_folder)
+        console.print(f"[blue]Undergrad RA: loading paper {paper_path}[/blue]")
+        raw = paper_path.read_text(encoding="utf-8")
+        preface, body, suffix = self._extract_paper_body(raw)
+
+        # Load professor's hints if present (optional).
+        hints = []
+        hints_path = paper_folder / "citation_hints.json"
+        if hints_path.exists():
+            try:
+                hints = json.loads(hints_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                console.print(f"[yellow]Could not parse {hints_path}, ignoring[/yellow]")
+
+        metadata = self._load_source_metadata()
+        source_keys = list(metadata.keys())
+
+        plans = self._generate_search_plans(body, hints, source_keys)
+        console.print(f"[blue]Generated {len(plans)} search plan(s)[/blue]")
+        if not plans:
+            console.print("[yellow]No primary-source references identified — skipping citations[/yellow]")
+            return paper_path
+
+        claims_with_passages = self._fetch_passages(plans)
+        total_passages = sum(len(c.get("passages", [])) for c in claims_with_passages)
+        console.print(f"[blue]Fetched {total_passages} candidate passage(s) across {len(claims_with_passages)} claim(s)[/blue]")
+
+        edits = self._generate_edits(body, claims_with_passages, metadata)
+        console.print(f"[blue]Model proposed {len(edits)} edit(s)[/blue]")
+
+        valid_edits = []
+        dropped = []
+        for edit in edits:
+            reason = self._validate_edit(edit, body, claims_with_passages, metadata)
+            if reason is None:
+                valid_edits.append(edit)
+            else:
+                dropped.append({"edit": edit, "reason": reason})
+                console.print(f"[yellow]Dropped edit ({reason}): source={edit.get('source_key')}[/yellow]")
+
+        console.print(f"[green]{len(valid_edits)} edit(s) passed validation[/green]")
+
+        # Apply edits. If two edits share a `find` string the second has
+        # already been made non-unique by the first application; skip it.
+        inline_quotes_by_key: dict = {}
+        applied = []
+        for edit in valid_edits:
+            if edit["find"] not in body:
+                console.print(f"[yellow]Skipping edit (find no longer present after prior edit): {edit.get('source_key')}[/yellow]")
+                continue
+            body = body.replace(edit["find"], edit["replace"], 1)
+            applied.append(edit)
+            inline_quotes_by_key.setdefault(edit["source_key"], []).append(edit["verbatim_quote"])
+
+        console.print(f"[green]Applied {len(applied)} edit(s)[/green]")
+
+        if applied:
+            used_keys = sorted(set(e["source_key"] for e in applied))
+            citations_md = self._build_citations_section(used_keys, metadata, inline_quotes_by_key)
+            # Append inside the <academic_paper> block (before the closing tag
+            # in the suffix). If no tag, append at end of body.
+            body = body.rstrip() + "\n\n" + citations_md
+
+        # Reassemble and write back.
+        new_raw = preface + body + suffix
+        paper_path.write_text(new_raw, encoding="utf-8")
+
+        # Write sidecar for debugging / reruns.
+        sidecar = paper_folder / "undergrad_research_assistant.json"
+        with open(sidecar, "w", encoding="utf-8") as f:
+            json.dump({
+                "plans": plans,
+                "claims_with_passages": claims_with_passages,
+                "proposed_edits": edits,
+                "applied_edits": applied,
+                "dropped_edits": dropped,
+            }, f, indent=2, ensure_ascii=False)
+        console.print(f"[blue]Saved undergrad RA sidecar to {sidecar}[/blue]")
+
+        return paper_path
 
 
 class ReviewerBot:
@@ -3582,15 +3942,41 @@ def generate_paper(notes_folder, topic, topic_shorthand, paper_folder, min_ratin
             output_path = professor_bot.save_paper(paper_content, topic, target_paper_folder, notes_folder, min_rating=min_rating)
             
             progress.update(task2, description="✓ Professor bot complete")
-            
+
             console.print(f"[green]✓ Paper generated and saved to: {output_path}[/green]")
             console.print(f"[blue]Paper folder contents: {target_paper_folder}[/blue]")
-            
+
+            # Step 4: Undergrad research assistant adds verbatim citations
+            task3 = progress.add_task("Running undergrad research assistant...", total=None)
+            try:
+                undergrad_bot = UndergradResearchAssistantBot(claude_api_key)
+                undergrad_bot.add_citations(target_paper_folder)
+                progress.update(task3, description="✓ Undergrad RA complete")
+            except Exception as e:
+                progress.update(task3, description="⚠ Undergrad RA failed")
+                console.print(f"[yellow]Undergrad RA step failed: {e}[/yellow]")
+
+            # Step 5: Verify citations (non-AI grep check)
+            task4 = progress.add_task("Verifying citations...", total=None)
+            import subprocess
+            verify_result = subprocess.run(
+                ["uv", "run", "python", "verify_citations.py", str(output_path)],
+                capture_output=True, text=True
+            )
+            console.print(verify_result.stdout)
+            if verify_result.stderr.strip():
+                console.print(f"[dim]{verify_result.stderr}[/dim]")
+            if verify_result.returncode != 0:
+                console.print("[yellow]⚠ Some citations could not be verified — see report above[/yellow]")
+                progress.update(task4, description="⚠ Citation verification found issues")
+            else:
+                progress.update(task4, description="✓ Citations verified")
+
             # Show a preview of the paper
             console.print("\n[blue]Paper preview:[/blue]")
             preview = paper_content[:500] + "..." if len(paper_content) > 500 else paper_content
             console.print(Markdown(preview))
-            
+
         except Exception as e:
             console.print(f"[red]Error: {e}[/red]")
 
@@ -3666,6 +4052,47 @@ def research_assistant(notes_folder, topic, topic_shorthand, output_format, max_
         
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
+
+
+@cli.command(name='undergrad-assistant')
+@click.option('--paper-folder', required=True, help='Path to paper folder containing paper*.md (and optionally citation_hints.json)')
+def undergrad_assistant(paper_folder):
+    """Run the undergrad research assistant to add verbatim-quoted citations
+    to a paper that has already been written by the professor bot.
+
+    Reads paper*.md (and citation_hints.json if present), searches sources/
+    for passages that ground each philosophical reference, and rewrites the
+    paper in place with inline quotes + a ## Citations section."""
+    claude_api_key = os.getenv('CLAUDE_API_KEY')
+    if not claude_api_key:
+        console.print("[red]Error: CLAUDE_API_KEY must be set in environment variables[/red]")
+        return
+    target = Path(paper_folder)
+    if not target.exists():
+        console.print(f"[red]Error: paper folder not found: {paper_folder}[/red]")
+        return
+    bot = UndergradResearchAssistantBot(claude_api_key)
+    try:
+        out = bot.add_citations(target)
+        console.print(f"[green]✓ Citations added to {out}[/green]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+
+
+@cli.command(name='verify-citations')
+@click.argument('paper_paths', nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
+@click.option('--json-output', is_flag=True, help='Emit JSON instead of human-readable report')
+def verify_citations_cmd(paper_paths, json_output):
+    """Verify citations in a paper markdown (or folder of papers). Non-AI —
+    greps sources/ for each verbatim quote and flags any that can't be
+    located. Exits non-zero on any hallucinated citation."""
+    import subprocess
+    args = ["uv", "run", "python", "verify_citations.py"]
+    if json_output:
+        args.append("--json-output")
+    args.extend(str(p) for p in paper_paths)
+    result = subprocess.run(args)
+    sys.exit(result.returncode)
 
 
 @cli.command()
